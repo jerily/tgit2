@@ -3,8 +3,8 @@
 Manage Git repositories and linked worktrees from Tcl using libgit2.
 
 ```tcl
-package require tgit2 0.2.0
-tgit2::clone -depth 1 https://github.com/jerily/ttrek-registry.git ./registry
+package require tgit2 0.3.0
+tgit2::clone -depth 1 https://github.com/jerily/tgit2.git ./checkout
 ```
 
 ## Commands
@@ -32,6 +32,42 @@ parents. A worktree name is one branch-name component. Each checkout owns a
 branch under `refs/heads/tgit2-worktrees/`. Export or retain a reference to a
 commit before removing its checkout. Commits use the identity
 `tgit2 <tgit2@localhost>`.
+
+## Separate metadata directories and snapshots
+
+To keep a portable working directory with its Git metadata under a custom name,
+use a fresh metadata directory directly inside the worktree. Both paths remain
+valid after moving the tree together.
+
+```tcl
+set work [file normalize workspace]
+file mkdir $work
+set repo [file join $work .history]
+tgit2::repository init $repo $work "Example Author" author@example.invalid "Initial snapshot"
+set ignores {/build/}
+set id [tgit2::snapshot amend $repo $work $ignores]
+```
+
+| Command | Result |
+| --- | --- |
+| `tgit2::repository init gitDir workDir author email message` | Exclusively creates a new metadata directory and returns the initial commit ID. Uses libgit2's configured initial branch. |
+| `tgit2::repository configure gitDir workDir` | Sets an existing repository's local `core.bare=false` and `core.worktree=..` together. |
+| `tgit2::repository open gitDir workDir` | Checks that libgit2 can open the given repository with this worktree. |
+| `tgit2::repository path repository` | Returns the absolute metadata directory, including the linked checkout's own metadata path when applicable. |
+| `tgit2::repository ahead_behind repository localRef upstreamRef` | Returns a two-element list containing the local reference's ahead and behind commit counts. Both arguments are reference names, for example `HEAD` and `refs/remotes/origin/main`. |
+| `tgit2::snapshot amend gitDir workDir ignoreRules` | Stages eligible worktree changes, including deletions, and replaces the HEAD commit's tree. Returns its full ID and preserves the commit's parents, identity, timestamps and message. |
+| `tgit2::snapshot reset gitDir workDir ignoreRules` | Hard-resets tracked files and the index to HEAD. Local modifications to tracked files are discarded. |
+| `tgit2::snapshot untracked gitDir workDir ignoreRules` | Lists untracked paths relative to the worktree. Untracked directories have a trailing slash. |
+
+Repository lookup stays at the supplied directory. The snapshot operations
+honor repository ignore files and the supplied Tcl list of additional Git
+ignore rules for that call. The metadata directory itself is excluded. Choose a metadata directory name
+without line breaks so Git can represent it as a literal ignore rule.
+Use an empty list for no additional rules.
+
+A libgit2 error from a repository or snapshot subcommand provides the Tcl
+error code `{TGIT2 subcommand returnCode errorClass}`. Validation failures can
+report the shorter `{TGIT2 subcommand}`.
 
 ## Build from source
 

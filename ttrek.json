@@ -1,6 +1,6 @@
 {
   "name": "tgit2",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "description": "Git repositories and linked worktrees for Tcl using libgit2.",
   "languages": [
@@ -23,7 +23,7 @@
     "default": [
       {
         "cmd": "download",
-        "url": "https://github.com/jerily/tgit2/archive/refs/tags/v0.2.0.tar.gz"
+        "url": "https://github.com/jerily/tgit2/releases/download/v0.3.0/tgit2-0.3.0.tar.gz"
       },
       {
         "cmd": "unpack"
