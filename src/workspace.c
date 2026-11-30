@@ -46,7 +46,7 @@ typedef struct {
     Tcl_Encoding utf8;
     git_repository *repo;
     Tcl_Obj *const *obj;
-    const char *arg[4];
+    const char *arg[5];
 } Call;
 
 static int create_bare(git_repository **out, const char *path)
@@ -359,16 +359,201 @@ done:
     return rc;
 }
 
+/* The metadata directory of a separate worktree is its direct child. Store
+ * ".." on disk so moving the entire tree preserves the repository. */
+static int configure_separate(Call *c)
+{
+    git_config *config = NULL;
+    git_transaction *tx = NULL;
+    int rc = git_repository_config(&config, c->repo);
+    if (!rc) rc = git_config_lock(&tx, config);
+    if (!rc) rc = git_config_set_bool(config, "core.bare", 0);
+    if (!rc) rc = git_config_set_string(config, "core.worktree", "..");
+    if (!rc) rc = git_repository_set_workdir(c->repo, c->arg[1], 0);
+    if (!rc) rc = git_transaction_commit(tx);
+    git_transaction_free(tx);
+    git_config_free(config);
+    return rc;
+}
+
+static int init_separate(Call *c)
+{
+    git_index *index = NULL;
+    git_tree *tree = NULL;
+    git_signature *sig = NULL;
+    git_oid tree_id, commit_id;
+    /* Claim the leaf before initializing. A competing initializer or an existing
+     * metadata directory belongs to its current owner, including on failure. */
+    if (Tcl_FSCreateDirectory(c->obj[0]) != 0) {
+        Tcl_SetObjResult(c->interp, Tcl_ObjPrintf("could not create metadata directory \"%s\": %s",
+                         c->arg[0], Tcl_PosixError(c->interp)));
+        return -1;
+    }
+    int rc = git_repository_init(&c->repo, c->arg[0], 1);
+    if (!rc) rc = configure_separate(c);
+    if (!rc) rc = git_repository_index(&index, c->repo);
+    if (!rc) rc = git_index_write_tree(&tree_id, index);
+    if (!rc) rc = git_index_write(index);
+    if (!rc) rc = git_tree_lookup(&tree, c->repo, &tree_id);
+    if (!rc) rc = git_signature_now(&sig, c->arg[2], c->arg[3]);
+    if (!rc) rc = git_commit_create(&commit_id, c->repo, "HEAD", sig, sig, NULL, c->arg[4], tree, 0, NULL);
+    if (!rc) oid_result(c->interp, &commit_id);
+    git_signature_free(sig);
+    git_tree_free(tree);
+    git_index_free(index);
+    if (rc < 0) {
+        git_repository_free(c->repo);
+        c->repo = NULL;
+        Tcl_FSRemoveDirectory(c->obj[0], 1, NULL);
+    }
+    return rc;
+}
+
+static int open_separate(Call *c)
+{
+    return git_repository_set_workdir(c->repo, c->arg[1], 0);
+}
+
+/* Match the metadata directory literally even when its name has glob syntax.
+ * Add this rule after caller rules so it cannot be re-included by accident. */
+static int ignore_metadata(Call *c)
+{
+    const char *name = strrchr(c->arg[0], '/') + 1;
+    Tcl_DString rule;
+    Tcl_DStringInit(&rule);
+    Tcl_DStringAppend(&rule, "/", 1);
+    for (; *name; ++name) {
+        if (strchr("\\*?[] ", *name)) Tcl_DStringAppend(&rule, "\\", 1);
+        Tcl_DStringAppend(&rule, name, 1);
+    }
+    Tcl_DStringAppend(&rule, "/", 1);
+    int rc = git_ignore_add_rule(c->repo, Tcl_DStringValue(&rule));
+    Tcl_DStringFree(&rule);
+    return rc;
+}
+
+static int snapshot_rules(Call *c)
+{
+    Tcl_Obj **rules;
+    TgitSize count;
+    int rc = open_separate(c);
+    if (rc < 0) return rc;
+    if (Tcl_ListObjGetElements(c->interp, c->obj[2], &count, &rules) != TCL_OK) return -1;
+    for (TgitSize i = 0; i < count; i++) {
+        Tcl_DString buf;
+        Tcl_DStringInit(&buf);
+        rc = external_string(c->interp, c->utf8, rules[i], &buf);
+        if (!rc) rc = git_ignore_add_rule(c->repo, Tcl_DStringValue(&buf));
+        Tcl_DStringFree(&buf);
+        if (rc < 0) break;
+    }
+    return rc < 0 ? rc : ignore_metadata(c);
+}
+
+static int snapshot_amend(Call *c)
+{
+    git_index *index = NULL;
+    git_tree *tree = NULL;
+    git_commit *commit = NULL;
+    git_oid tree_id, head, id;
+    int rc = snapshot_rules(c);
+    if (!rc) rc = git_repository_index(&index, c->repo);
+    if (!rc) rc = git_index_add_all(index, NULL, 0, NULL, NULL);
+    if (!rc) rc = git_index_write_tree(&tree_id, index);
+    if (!rc) rc = git_index_write(index);
+    if (!rc) rc = git_tree_lookup(&tree, c->repo, &tree_id);
+    if (!rc) rc = git_reference_name_to_id(&head, c->repo, "HEAD");
+    if (!rc) rc = git_commit_lookup(&commit, c->repo, &head);
+    if (!rc) rc = git_commit_amend(&id, commit, "HEAD", NULL, NULL, NULL, NULL, tree);
+    if (!rc) oid_result(c->interp, &id);
+    git_commit_free(commit);
+    git_tree_free(tree);
+    git_index_free(index);
+    return rc;
+}
+
+static int snapshot_reset(Call *c)
+{
+    git_object *head = NULL;
+    int rc = snapshot_rules(c);
+    if (!rc) rc = git_revparse_single(&head, c->repo, "HEAD");
+    if (!rc) rc = git_reset(c->repo, head, GIT_RESET_HARD, NULL);
+    git_object_free(head);
+    return rc;
+}
+
+static int snapshot_untracked(Call *c)
+{
+    git_status_options options;
+    git_status_list *status = NULL;
+    int rc = snapshot_rules(c);
+    if (!rc) rc = git_status_options_init(&options, GIT_STATUS_OPTIONS_VERSION);
+    if (!rc) {
+        options.show = GIT_STATUS_SHOW_INDEX_AND_WORKDIR;
+        options.flags = GIT_STATUS_OPT_INCLUDE_UNTRACKED;
+        rc = git_status_list_new(&status, c->repo, &options);
+    }
+    if (!rc) {
+        Tcl_Obj *paths = Tcl_NewListObj(0, NULL);
+        size_t count = git_status_list_entrycount(status);
+        for (size_t i = 0; i < count; i++) {
+            const git_status_entry *entry = git_status_byindex(status, i);
+            if (entry->status & GIT_STATUS_WT_NEW) {
+                const char *path = entry->index_to_workdir->new_file.path;
+                Tcl_ListObjAppendElement(NULL, paths, Tcl_NewStringObj(path, -1));
+            }
+        }
+        Tcl_SetObjResult(c->interp, paths);
+    }
+    git_status_list_free(status);
+    return rc;
+}
+
+static int repo_path(Call *c)
+{
+    Tcl_SetObjResult(c->interp, Tcl_NewStringObj(git_repository_path(c->repo), -1));
+    return 0;
+}
+
+static int ahead_behind(Call *c)
+{
+    git_oid local, upstream;
+    size_t ahead, behind;
+    int rc = git_reference_name_to_id(&local, c->repo, c->arg[1]);
+    if (!rc) rc = git_reference_name_to_id(&upstream, c->repo, c->arg[2]);
+    if (!rc) rc = git_graph_ahead_behind(&ahead, &behind, c->repo, &local, &upstream);
+    if (!rc) {
+        Tcl_Obj *counts[] = {Tcl_NewWideIntObj((Tcl_WideInt)ahead), Tcl_NewWideIntObj((Tcl_WideInt)behind)};
+        Tcl_SetObjResult(c->interp, Tcl_NewListObj(2, counts));
+    }
+    return rc;
+}
+
+static int direct_child(const char *directory, const char *parent)
+{
+    size_t len = strlen(parent);
+    if (!len || strncmp(directory, parent, len) != 0) return 0;
+    const char *child = directory + len;
+    if (parent[len - 1] != '/') {
+        if (*child != '/') return 0;
+        child++;
+    }
+    return *child && !strchr(child, '/');
+}
+
+enum { EXTENDED_ERROR = 1, SEPARATE_WORKDIR = 2 };
+
 typedef struct {
     const char *name;
     const char *usage;
     int count;
     int (*function)(Call *c);
+    unsigned int flags;
 } Command;
 
 static int invoke(const Command *cmd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 {
-    Tcl_DString buffers[4];
+    Tcl_DString buffers[5];
     Call c = {0};
     int converted = 0, rc = -1;
     if (objc != cmd->count + 1) {
@@ -383,7 +568,8 @@ static int invoke(const Command *cmd, Tcl_Interp *interp, int objc, Tcl_Obj *con
         Tcl_DStringInit(&buffers[i]);
         converted++;
         Tcl_Obj *value = c.obj[i];
-        if (i == 0 || (i == 2 && (cmd->function == add_worktree || cmd->function == export_bare))) {
+        if (i == 0 || (i == 1 && (cmd->flags & SEPARATE_WORKDIR)) ||
+            (i == 2 && (cmd->function == add_worktree || cmd->function == export_bare))) {
             value = Tcl_FSGetNormalizedPath(interp, value);
             if (!value || !Tcl_FSGetNativePath(value)) {
                 invalid(interp, "expected a native filesystem path");
@@ -393,17 +579,32 @@ static int invoke(const Command *cmd, Tcl_Interp *interp, int objc, Tcl_Obj *con
         if (external_string(interp, c.utf8, value, &buffers[i]) < 0) goto done;
         c.arg[i] = Tcl_DStringValue(&buffers[i]);
     }
-    if (cmd->function != init_repo &&
-        git_repository_open_ext(&c.repo, c.arg[0], GIT_REPOSITORY_OPEN_NO_SEARCH, NULL) < 0)
+    if ((cmd->flags & SEPARATE_WORKDIR) && !direct_child(c.arg[0], c.arg[1])) {
+        invalid(interp, "metadata directory must be a direct child of the worktree");
         goto done;
+    }
+    if ((cmd->flags & SEPARATE_WORKDIR) && strpbrk(strrchr(c.arg[0], '/') + 1, "\r\n")) {
+        invalid(interp, "metadata directory name cannot contain a line break");
+        goto done;
+    }
+    if (cmd->function != init_repo && cmd->function != init_separate) {
+        rc = git_repository_open_ext(&c.repo, c.arg[0], GIT_REPOSITORY_OPEN_NO_SEARCH, NULL);
+        if (rc < 0) goto done;
+    }
     rc = cmd->function(&c);
 done:
     if (rc < 0) {
-        if (Tcl_GetStringResult(interp)[0] == 0) {
-            const git_error *err = git_error_last();
+        int has_libgit_error = Tcl_GetStringResult(interp)[0] == 0;
+        const git_error *err = has_libgit_error ? git_error_last() : NULL;
+        if (has_libgit_error)
             Tcl_SetObjResult(interp, Tcl_NewStringObj(err ? err->message : "Git operation failed", -1));
+        if ((cmd->flags & EXTENDED_ERROR) && err) {
+            Tcl_Obj *code[] = {Tcl_NewStringObj("TGIT2", -1), Tcl_NewStringObj(cmd->name, -1),
+                               Tcl_NewIntObj(rc), Tcl_NewIntObj(err->klass)};
+            Tcl_SetObjErrorCode(interp, Tcl_NewListObj(4, code));
+        } else {
+            Tcl_SetErrorCode(interp, "TGIT2", cmd->name, NULL);
         }
-        Tcl_SetErrorCode(interp, "TGIT2", cmd->name, NULL);
     }
     git_repository_free(c.repo);
     for (int i = 0; i < converted; i++) Tcl_DStringFree(&buffers[i]);
@@ -433,27 +634,43 @@ static int subcommand(ClientData data, Tcl_Interp *interp, int objc, Tcl_Obj *co
 void tgit2_register_workspace(Tcl_Interp *interp)
 {
     static const Command commands[] = {
-        {"::tgit2::init", "directory", 1, init_repo},
-        {"::tgit2::stage", "worktree paths", 2, stage},
-        {"::tgit2::commit", "worktree paths message", 3, commit},
-        {"::tgit2::status", "worktree", 1, status},
-        {"::tgit2::diff", "worktree", 1, diff},
-        {"::tgit2::verify", "repository commitId", 2, verify},
-        {"::tgit2::export_bare", "repository commitId directory", 3, export_bare},
-        {NULL, NULL, 0, NULL}
+        {"::tgit2::init", "directory", 1, init_repo, 0},
+        {"::tgit2::stage", "worktree paths", 2, stage, 0},
+        {"::tgit2::commit", "worktree paths message", 3, commit, 0},
+        {"::tgit2::status", "worktree", 1, status, 0},
+        {"::tgit2::diff", "worktree", 1, diff, 0},
+        {"::tgit2::verify", "repository commitId", 2, verify, 0},
+        {"::tgit2::export_bare", "repository commitId directory", 3, export_bare, 0},
+        {NULL, NULL, 0, NULL, 0}
     };
     static const Command worktrees[] = {
-        {"add", "repository name directory commitId", 4, add_worktree},
-        {"list", "repository", 1, list_worktrees},
-        {"remove", "repository name", 2, remove_worktree},
-        {"prune", "repository name", 2, prune_missing},
-        {NULL, NULL, 0, NULL}
+        {"add", "repository name directory commitId", 4, add_worktree, 0},
+        {"list", "repository", 1, list_worktrees, 0},
+        {"remove", "repository name", 2, remove_worktree, 0},
+        {"prune", "repository name", 2, prune_missing, 0},
+        {NULL, NULL, 0, NULL, 0}
     };
     static const Command refs[] = {
-        {"get", "repository refName", 2, get_ref},
-        {"update", "repository refName expectedId newId", 4, update_ref},
-        {NULL, NULL, 0, NULL}
+        {"get", "repository refName", 2, get_ref, 0},
+        {"update", "repository refName expectedId newId", 4, update_ref, 0},
+        {NULL, NULL, 0, NULL, 0}
     };
+    static const Command repositories[] = {
+        {"init", "gitDir workDir author email message", 5, init_separate, EXTENDED_ERROR | SEPARATE_WORKDIR},
+        {"configure", "gitDir workDir", 2, configure_separate, EXTENDED_ERROR | SEPARATE_WORKDIR},
+        {"open", "gitDir workDir", 2, open_separate, EXTENDED_ERROR | SEPARATE_WORKDIR},
+        {"path", "repository", 1, repo_path, EXTENDED_ERROR},
+        {"ahead_behind", "repository localRef upstreamRef", 3, ahead_behind, EXTENDED_ERROR},
+        {NULL, NULL, 0, NULL, 0}
+    };
+    static const Command snapshots[] = {
+        {"amend", "gitDir workDir ignoreRules", 3, snapshot_amend, EXTENDED_ERROR | SEPARATE_WORKDIR},
+        {"reset", "gitDir workDir ignoreRules", 3, snapshot_reset, EXTENDED_ERROR | SEPARATE_WORKDIR},
+        {"untracked", "gitDir workDir ignoreRules", 3, snapshot_untracked, EXTENDED_ERROR | SEPARATE_WORKDIR},
+        {NULL, NULL, 0, NULL, 0}
+    };
+    Tcl_CreateObjCommand(interp, "::tgit2::repository", subcommand, (ClientData)repositories, NULL);
+    Tcl_CreateObjCommand(interp, "::tgit2::snapshot", subcommand, (ClientData)snapshots, NULL);
     for (const Command *cmd = commands; cmd->name; ++cmd)
         Tcl_CreateObjCommand(interp, cmd->name, simple_cmd, (ClientData)cmd, NULL);
     Tcl_CreateObjCommand(interp, "::tgit2::worktree", subcommand, (ClientData)worktrees, NULL);

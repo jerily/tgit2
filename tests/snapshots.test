@@ -1,0 +1,147 @@
+package require tcltest 2
+package require -exact tgit2 0.3.0
+namespace import ::tcltest::*
+
+proc writeFile {path contents} {
+    set ch [open $path wb]
+    try {puts -nonewline $ch $contents} finally {close $ch}
+}
+proc readFile {path} {
+    set ch [open $path rb]
+    try {read $ch} finally {close $ch}
+}
+
+test snapshot-roundtrip {A separate worktree can be saved, moved and restored} -setup {
+    set work [makeDirectory {movable snapshot}]
+    set meta [file join $work {.history[1]}]
+    set moved [makeDirectory {snapshot destination}]
+    set initial [tgit2::repository init $meta $work Example author@example.invalid {Base snapshot}]
+    set git [list exec git --git-dir=$meta]
+    set identity [{*}$git show -s --format=%an:%ae:%at:%cn:%ce:%ct:%s:%P HEAD]
+} -body {
+    writeFile [file join $work {tracked é}] version1
+    writeFile [file join $work deleted] old
+    file mkdir [file join $work .history1]
+    writeFile [file join $work .history1 file] literal
+    file mkdir [file join $work cache]
+    writeFile [file join $work cache result] keep
+    # Ignore rules apply to one operation. Metadata remains excluded even
+    # when a rule explicitly tries to include the literal directory.
+    set rules [list /cache/ {!/.history\[1\]/}]
+    set first [tgit2::snapshot amend $meta $work $rules]
+    file delete [file join $work deleted]
+    set second [tgit2::snapshot amend $meta $work $rules]
+    set same [tgit2::snapshot amend $meta $work $rules]
+    set files [{*}$git -c core.quotepath=false ls-tree --name-only HEAD]
+    file mkdir [file join $work other]
+    writeFile [file join $work other orphan] untracked
+    writeFile [file join $work {tracked é}] modified
+    tgit2::snapshot reset $meta $work $rules
+    set untracked [tgit2::snapshot untracked $meta $work $rules]
+    set atHead [expr {[tgit2::ref get $meta HEAD] eq $second}]
+    set signature [{*}$git show -s --format=%an:%ae:%at:%cn:%ce:%ct:%s:%P HEAD]
+    set new [file join $moved workspace]
+    file rename $work $new
+    set newMeta [file join $new [file tail $meta]]
+    tgit2::repository open $newMeta $new
+    list [expr {$initial ne $first && $first ne $second && $second eq $same}] \
+        $atHead [expr {$signature eq $identity}] [expr {[split $files "\n"] eq [list .history1 {tracked é}]}] \
+        [readFile [file join $new {tracked é}]] [readFile [file join $new cache result]] $untracked \
+        [expr {[tgit2::ref get $newMeta HEAD] eq $second}] [exec git --git-dir=$newMeta config core.worktree]
+} -cleanup {
+    removeDirectory $moved
+    if {[file exists $work]} {removeDirectory $work}
+} -result {1 1 1 1 version1 keep other/ 1 ..}
+
+test snapshot-errors {Only the initializer that claimed a new directory can clean it up} -setup {
+    set work [makeDirectory {snapshot errors}]
+    set meta [file join $work store]
+    set invalid [file join $work invalid]
+    set oid [tgit2::repository init $meta $work Example author@example.invalid snapshot]
+    set config [file join $meta config]
+    set before [readFile $config]
+} -body {
+    set duplicate [catch {tgit2::repository init $meta $work Other other@example.invalid other}]
+    set failed [catch {tgit2::repository init $invalid $work {} {} invalid}]
+    writeFile $config.lock existing
+    set lock [catch {tgit2::repository configure $meta $work} message options]
+    list $duplicate [expr {[tgit2::ref get $meta HEAD] eq $oid}] $failed [file exists $invalid] \
+        $lock [lrange [dict get $options -errorcode] 0 1] [readFile $config.lock] \
+        [expr {[readFile $config] eq $before}] [catch {tgit2::snapshot reset $meta [file dirname $work] {}}]
+} -cleanup {removeDirectory $work} -result {1 1 1 0 1 {TGIT2 configure} existing 1 1}
+
+test repository-graph {Resolve linked checkout metadata and compare named refs at the supplied path} -setup {
+    set dir [makeDirectory {repository graph}]
+    set repo [file join $dir repo]
+    set linked [file join $dir linked]
+    exec git init -q $repo
+    set git [list exec git -C $repo -c user.name=Example -c user.email=author@example.invalid -c commit.gpgsign=false]
+    {*}$git commit -q --allow-empty -m first
+    set first [tgit2::ref get $repo HEAD]
+    {*}$git commit -q --allow-empty -m second
+    {*}$git update-ref refs/remotes/origin/main [tgit2::ref get $repo HEAD]
+    {*}$git worktree add -q --detach $linked $first
+    {*}$git commit -q --allow-empty -m third
+} -body {
+    set expected [file normalize [exec git -C $linked rev-parse --absolute-git-dir]]
+    set actual [file normalize [tgit2::repository path $linked]]
+    file mkdir [file join $repo nested]
+    catch {tgit2::repository ahead_behind $repo HEAD refs/remotes/missing/main} message options
+    list [expr {$actual eq $expected}] [tgit2::repository ahead_behind $repo HEAD refs/remotes/origin/main] \
+        [tgit2::repository ahead_behind $linked HEAD refs/remotes/origin/main] \
+        [catch {tgit2::repository path [file join $repo nested]}] [lrange [dict get $options -errorcode] 0 2]
+} -cleanup {removeDirectory $dir} -result {1 {1 0} {0 1} 1 {TGIT2 ahead_behind -3}}
+
+test repository-migration {A renamed Git directory can use its parent as a relative worktree} -setup {
+    set repo [makeDirectory {existing checkout}]
+    exec git init -q $repo
+    exec git -C $repo -c user.name=Example -c user.email=author@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m first
+    set first [tgit2::ref get $repo HEAD]
+    set meta [file join $repo metadata]
+    file rename [file join $repo .git] $meta
+} -body {
+    tgit2::repository configure $meta $repo
+    writeFile [file join $repo file] content
+    tgit2::snapshot amend $meta $repo {}
+    list [expr {[tgit2::ref get $meta HEAD] ne $first}] [exec git --git-dir=$meta config core.worktree] \
+        [exec git --git-dir=$meta ls-tree -r --name-only HEAD]
+} -cleanup {removeDirectory $repo} -result {1 .. file}
+
+test exclusive-init {Two initializers cannot replace each other's initial commit} -setup {
+    set work [makeDirectory {concurrent initialization}]
+    set script [file join $work worker.tcl]
+    writeFile $script {
+        package require -exact tgit2 0.3.0
+        lassign $argv work author
+        close [open [file join $work ready-$author] w]
+        set deadline [expr {[clock milliseconds] + 10000}]
+        while {![file exists [file join $work start]]} {
+            if {[clock milliseconds] > $deadline} {error "timeout waiting for concurrent initialization"}
+            after 5
+        }
+        if {[catch {tgit2::repository init [file join $work metadata] $work $author git@example.invalid $author}]} {
+            puts refused
+        } else {puts $author}
+    }
+    set children {}
+} -body {
+    foreach author {one two} {
+        lappend children [open [list | [info nameofexecutable] $script $work $author] r]
+    }
+    set deadline [expr {[clock milliseconds] + 10000}]
+    while {[llength [glob -directory $work -nocomplain ready-*]] < 2} {
+        if {[clock milliseconds] > $deadline} {error "timeout starting workers"}
+        after 5
+    }
+    writeFile [file join $work start] {}
+    set outcomes [lmap child $children {string trim [read $child]}]
+    set who [exec git --git-dir=[file join $work metadata] log -1 --format=%an]
+    expr {$who in {one two} && [lsort $outcomes] eq [lsort [list refused $who]]}
+} -cleanup {
+    foreach child $children {catch {close $child}}
+    removeDirectory $work
+} -result 1
+
+set failed $::tcltest::numTests(Failed)
+cleanupTests
+exit [expr {$failed != 0}]
