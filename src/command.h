@@ -12,7 +12,7 @@ typedef int TgitSize;
 typedef Tcl_Size TgitSize;
 #endif
 
-enum { MAX_CALL_ARGS = 6 };
+enum { MAX_CALL_ARGS = 7 };
 enum { EXTENDED_ERROR = 1, SEPARATE_WORKDIR = 2, BINARY_LAST = 4 };
 
 typedef struct {

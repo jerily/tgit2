@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(tgit2 VERSION 0.4.0 LANGUAGES C)
+project(tgit2 VERSION 0.5.0 LANGUAGES C)
 option(BUILD_SHARED_LIBS "Build a loadable Tcl extension" ON)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 find_package(TclStub 8.6 REQUIRED)

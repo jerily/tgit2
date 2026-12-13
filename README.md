@@ -3,7 +3,7 @@
 Manage Git repositories and linked worktrees from Tcl using libgit2.
 
 ```tcl
-package require tgit2 0.4.0
+package require tgit2 0.5.0
 tgit2::clone -depth 1 https://github.com/jerily/tgit2.git ./checkout
 ```
 
@@ -41,7 +41,7 @@ ID. It writes objects and shallow boundaries. The caller chooses when to
 publish the new tip.
 
 ```tcl
-package require tgit2 0.4.0
+package require tgit2 0.5.0
 set repo [file normalize mirror.git]
 tgit2::repository bare $repo
 set tip [tgit2::fetch $repo https://github.com/jerily/tgit2.git HEAD 1 16777216 30]
@@ -72,8 +72,15 @@ Pack bytes contain objects only. For shallow histories, preserve the repository'
 `shallow` file and restore the applicable boundary IDs before walking or
 verifying commits. Use `verify` to check the selected histories after import.
 
-The anonymous fetch uses the supplied URL literally, skips URL rewrites,
-disables proxies and refuses off-site redirects. It checks the byte and time
+For HTTPS authentication, use `tgit2::fetch_https` with the same arguments
+as `fetch` followed by the name of a local variable holding a two-element
+list of username and password. Pass an empty variable name for anonymous
+access. `tgit2::probe_https repo url credentialVar` reads the advertised
+default branch without downloading objects. A public remote may succeed
+without challenging for credentials. Keep secrets out of URLs and logs.
+
+The fetch and probe commands use the supplied URL literally, skip URL rewrites,
+disable proxies and refuse redirects. Fetch checks the byte and time
 budgets during transfer and at completion. To bound socket waits and individual
 objects, the application launcher can call `tgit2::limits 5000 20000 16777216`
 once before starting workers. These are **process-wide** libgit2 settings for
@@ -129,6 +136,8 @@ cmake -S . -B build -DCMAKE_PREFIX_PATH="$prefix" \
     -DCMAKE_INSTALL_PREFIX="$prefix"
 cmake --build build
 ctest --test-dir build --output-on-failure
+# Optional HTTPS test with a temporary local certificate, Python 3 and OpenSSL.
+TCLLIBPATH="$PWD/build" python3 tests/https.py tclsh9.1
 cmake --install build
 ```
 

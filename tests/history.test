@@ -1,5 +1,5 @@
 package require tcltest 2
-package require tgit2 0.4.0
+package require tgit2 0.5.0
 namespace import ::tcltest::*
 
 proc putBytes {path value} {
@@ -33,6 +33,16 @@ tgit2::repository bare $repo
 test limits-startup {Only positive process-wide settings are accepted} -body {
     list [catch {tgit2::limits 0 20000 16777216}] [tgit2::limits 5000 20000 16777216]
 } -result {1 {}}
+
+test https-1 {Reject inappropriate transports and malformed credentials before connecting} -body {
+    set pair {user example-secret}
+    set bad {example-secret}
+    list [catch {tgit2::probe_https $repo $upstream pair}] \
+        [catch {tgit2::fetch_https $repo http://example.invalid/a HEAD 1 100 1 pair}] \
+        [catch {tgit2::probe_https $repo https://user@example.invalid/a pair}] \
+        [catch {tgit2::probe_https $repo https://example.invalid/a bad} msg] \
+        [string match *example-secret* $msg]
+} -result {1 1 1 1 0}
 
 test fetch-1 {Download a default branch without changing local refs} -body {
     set result [tgit2::fetch $repo $upstream HEAD 0 1000000 10]

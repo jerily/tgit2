@@ -103,7 +103,43 @@ typedef struct {
     size_t bytes;
     time_t deadline;
     int exceeded;
+    const char *url;
+    const char *username, *password;
+    int attempted;
 } Budget;
+
+/* Only respond to a single password challenge at the original HTTPS URL.
+ * Read credentials from a caller variable so the command line stays clean. */
+static int acquire(git_credential **out, const char *url, const char *user,
+                   unsigned int types, void *payload)
+{
+    Budget *budget = payload;
+    (void)user;
+    if (!budget->username || budget->attempted || !url || strcmp(url, budget->url) ||
+        !(types & GIT_CREDENTIAL_USERPASS_PLAINTEXT)) return GIT_EAUTH;
+    budget->attempted = 1;
+    return git_credential_userpass_plaintext_new(out, budget->username, budget->password);
+}
+
+static int credentials(Call *c, Budget *budget, int index)
+{
+    const char *url = c->arg[1];
+    if (strncmp(url, "https://", 8) || !url[8] || strpbrk(url, "@?#\\ \t\n\r"))
+        return invalid(c->interp, "expected a clean HTTPS URL");
+    budget->url = url;
+    if (!*c->arg[index]) return 0;
+    Tcl_Obj *pair = Tcl_ObjGetVar2(c->interp, c->obj[index], NULL, 0);
+    Tcl_Obj **items;
+    TgitSize count;
+    if (!pair || Tcl_ListObjGetElements(NULL, pair, &count, &items) != TCL_OK || count != 2)
+        return invalid(c->interp, "expected a credential pair");
+    budget->username = Tcl_GetString(items[0]);
+    budget->password = Tcl_GetString(items[1]);
+    if (!*budget->username || !*budget->password || strchr(budget->username, ':') ||
+        strpbrk(budget->username, "\r\n") || strpbrk(budget->password, "\r\n"))
+        return invalid(c->interp, "invalid credentials");
+    return 0;
+}
 
 static int progress(const git_indexer_progress *stats, void *payload)
 {
@@ -149,9 +185,9 @@ static int select_ref(Call *c, git_remote *remote, git_buf *branch,
     return *name ? 0 : invalid(c->interp, "remote reference unavailable");
 }
 
-/* Anonymous download. Only the object database and shallow boundary change.
+/* Single-reference download. Only the object database and shallow boundary change.
  * The caller decides which local reference, if any, to advance. */
-static int fetch(Call *c)
+static int transfer(Call *c, int probe, int auth)
 {
     git_remote *remote = NULL;
     git_config *config = NULL;
@@ -161,11 +197,16 @@ static int fetch(Call *c)
     git_buf branch = GIT_BUF_INIT;
     git_oid id;
     const char *name = NULL;
-    int bytes, seconds, rc;
-    if (Tcl_GetIntFromObj(c->interp, c->obj[3], &opts.depth) != TCL_OK ||
-        positive(c, 4, &bytes) < 0 || positive(c, 5, &seconds) < 0) return -1;
+    int bytes = 1, seconds = 10, rc;
+    if (!probe && (Tcl_GetIntFromObj(c->interp, c->obj[3], &opts.depth) != TCL_OK ||
+        positive(c, 4, &bytes) < 0 || positive(c, 5, &seconds) < 0)) return -1;
     if (opts.depth < 0) return invalid(c->interp, "depth cannot be negative");
-    Budget budget = {(size_t)bytes, time(NULL) + seconds, 0};
+    Budget budget = {.bytes = (size_t)bytes, .deadline = time(NULL) + seconds};
+    if (auth) {
+        if (credentials(c, &budget, probe ? 2 : 6) < 0) return -1;
+        connect.callbacks.credentials = opts.callbacks.credentials = acquire;
+        connect.callbacks.payload = &budget;
+    }
     create.repository = c->repo;
     create.flags = GIT_REMOTE_CREATE_SKIP_INSTEADOF;
     connect.follow_redirects = opts.follow_redirects = GIT_REMOTE_REDIRECT_NONE;
@@ -179,6 +220,11 @@ static int fetch(Call *c)
     if (!rc) rc = git_repository_set_config(c->repo, config);
     if (!rc) rc = git_remote_create_with_opts(&remote, c->arg[1], &create);
     if (!rc) rc = git_remote_connect_ext(remote, GIT_DIRECTION_FETCH, &connect);
+    if (probe) {
+        if (!rc) rc = git_remote_default_branch(&branch, remote);
+        if (!rc) Tcl_SetObjResult(c->interp, text(c, branch.ptr, -1));
+        goto done;
+    }
     if (!rc) rc = select_ref(c, remote, &branch, &name, &id);
     if (!rc) {
         char *source = (char *)name;
@@ -195,11 +241,18 @@ static int fetch(Call *c)
         field(result, "id", hex_id(&id));
         Tcl_SetObjResult(c->interp, result);
     }
+done:
     git_buf_dispose(&branch);
     git_remote_free(remote);
     git_config_free(config);
+    if (rc && auth && budget.username && !budget.exceeded)
+        return invalid(c->interp, "HTTPS Git operation failed");
     return rc;
 }
+
+static int fetch(Call *c) { return transfer(c, 0, 0); }
+static int fetch_https(Call *c) { return transfer(c, 0, 1); }
+static int probe_https(Call *c) { return transfer(c, 1, 1); }
 
 static int tree_at(Call *c, const char *oid, git_tree **tree)
 {
@@ -464,6 +517,8 @@ static int unpack(Call *c)
 }
 
 const Command tgit_history_commands[] = {
+    {"::tgit2::fetch_https", "repository url ref depth maxBytes timeoutSeconds credentialVar", 7, fetch_https, EXTENDED_ERROR},
+    {"::tgit2::probe_https", "repository url credentialVar", 3, probe_https, EXTENDED_ERROR},
     {"::tgit2::fetch", "repository url ref depth maxBytes timeoutSeconds", 6, fetch, EXTENDED_ERROR},
     {"::tgit2::resolve", "repository refOrId", 2, resolve, EXTENDED_ERROR},
     {"::tgit2::read_file", "repository commitId path maxBytes", 4, read_file, EXTENDED_ERROR},

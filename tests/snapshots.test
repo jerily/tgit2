@@ -1,5 +1,5 @@
 package require tcltest 2
-package require -exact tgit2 0.4.0
+package require -exact tgit2 0.5.0
 namespace import ::tcltest::*
 
 proc writeFile {path contents} {
@@ -111,7 +111,7 @@ test exclusive-init {Two initializers cannot replace each other's initial commit
     set work [makeDirectory {concurrent initialization}]
     set script [file join $work worker.tcl]
     writeFile $script {
-        package require -exact tgit2 0.4.0
+        package require -exact tgit2 0.5.0
         lassign $argv work author
         close [open [file join $work ready-$author] w]
         set deadline [expr {[clock milliseconds] + 10000}]
