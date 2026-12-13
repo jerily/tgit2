@@ -1,0 +1,106 @@
+package require tcltest 2
+package require tgit2 0.4.0
+namespace import ::tcltest::*
+
+proc putBytes {path value} {
+    set channel [open $path wb]
+    try {puts -nonewline $channel $value} finally {close $channel}
+}
+
+set dir [makeDirectory {object history}]
+set upstream [file join $dir source]
+set repo [file join $dir repo]
+set git [list exec git -C $upstream -c user.name=Example -c user.email=test@example.invalid \
+    -c commit.gpgsign=false -c tag.gpgsign=false]
+file mkdir [file join $upstream docs]
+{*}$git init -q -b trunk
+putBytes [file join $upstream docs title] "one\n"
+putBytes [file join $upstream gone] old
+{*}$git add .
+{*}$git commit -qm First
+set one [{*}$git rev-parse HEAD]
+{*}$git tag -a v1 -m Release
+{*}$git branch old
+file delete [file join $upstream gone]
+putBytes [file join $upstream docs title] "two\n"
+putBytes [file join $upstream docs café] [binary decode hex 00ff01]
+{*}$git add -A
+{*}$git commit -qm Second
+set two [{*}$git rev-parse HEAD]
+{*}$git tag v2
+tgit2::repository bare $repo
+
+test limits-startup {Only positive process-wide settings are accepted} -body {
+    list [catch {tgit2::limits 0 20000 16777216}] [tgit2::limits 5000 20000 16777216]
+} -result {1 {}}
+
+test fetch-1 {Download a default branch without changing local refs} -body {
+    set result [tgit2::fetch $repo $upstream HEAD 0 1000000 10]
+    set before [tgit2::ref list $repo]
+    tgit2::ref set $repo refs/heads/trunk [dict get $result id]
+    tgit2::ref head $repo refs/heads/trunk
+    list $result $before [tgit2::resolve $repo HEAD] [tgit2::ref list $repo]
+} -result [list [dict create ref refs/heads/trunk id $two] {} $two [dict create refs/heads/trunk $two]]
+
+test fetch-2 {Resolve branch, annotated and lightweight tags and literal IDs} -body {
+    list [tgit2::resolve $upstream refs/tags/v1] [tgit2::resolve $repo $two] \
+        {*}[lmap ref {old refs/tags/v1 v2} {dict get [tgit2::fetch $repo $upstream $ref 0 1000000 10] id}]
+} -result [list $one $two $one $one $two]
+
+test fetch-3 {Reject patterns, refspecs, unknown revisions and embedded NUL} -body {
+    lmap ref [list refs/heads/* trunk:refs/heads/old missing "trunk\x00extra"] {
+        catch {tgit2::fetch $repo $upstream $ref 0 1000000 10}
+    }
+} -result {1 1 1 1}
+
+test read-1 {Enumerate committed trees and read original bytes} -body {
+    list [lmap e [tgit2::read_dir $repo $two {} false 10] {dict get $e type}] \
+        [lmap e [tgit2::read_dir $repo $two {} true 10] {dict get $e path}] \
+        [lmap e [tgit2::read_dir $repo $two docs false 10] {dict get $e path}] \
+        [binary encode hex [tgit2::read_file $repo $two docs/café 3]] \
+        [tgit2::read_file $repo $one docs/title 4]
+} -result [list directory {docs docs/café docs/title} {café title} 00ff01 "one\n"]
+
+test diff-1 {Structured changes and patch format} -body {
+    set patch [tgit2::diff_tree $repo $one $two patch 4 8192]
+    list [tgit2::diff_tree $repo $one $two files 4 8192] \
+        [string match "*-one\n+two\n*" $patch] [tgit2::diff_tree $repo $two $two files 1 1] \
+        [lmap row [tgit2::log $repo $two 4] {dict get $row summary}]
+} -result {{{status added path docs/café} {status modified path docs/title} {status deleted path gone}} 1 {} {Second First}}
+
+test limits-1 {Limits fail before returning partial results} -body {
+    list [catch {tgit2::read_file $repo $two docs/title 3}] \
+        [catch {tgit2::read_dir $repo $two {} 1 2}] \
+        [catch {tgit2::diff_tree $repo $one $two files 2 8192}] \
+        [catch {tgit2::diff_tree $repo $one $two patch 10 8}] \
+        [catch {tgit2::pack $repo [list $two] 10}] \
+        [catch {tgit2::read_file $repo $two docs 1024}] \
+        [catch {tgit2::ref set $repo HEAD $one}] \
+        [catch {tgit2::repository bare $repo}]
+} -result {1 1 1 1 1 1 1 1}
+
+test pack-1 {Pack reachable histories and rebuild an independent object store} -body {
+    set target [file join $dir target]
+    tgit2::repository bare $target
+    set pack [tgit2::pack $repo [list $one $two] 1000000]
+    set bad [catch {tgit2::unpack $target [string range $pack 0 end-1]}]
+    tgit2::unpack $target $pack
+    tgit2::ref set $target refs/heads/main $two
+    list $bad [tgit2::verify $target $two] [tgit2::resolve $target HEAD] \
+        [exec git --git-dir=$target show ${one}:docs/title]
+} -result [list 1 $two $two one]
+
+test pack-2 {Preserve two independent tips across a shallow boundary} -body {
+    set target [file join $dir shallow]
+    putBytes [file join $repo shallow] "$two\n"
+    set pack [tgit2::pack $repo [list $one $two] 1000000]
+    tgit2::repository bare $target
+    tgit2::unpack $target $pack
+    putBytes [file join $target shallow] "$two\n"
+    list [llength [tgit2::log $target $two 10]] [tgit2::verify $target $one] [tgit2::verify $target $two]
+} -result [list 1 $one $two]
+
+removeDirectory $dir
+set failed $::tcltest::numTests(Failed)
+cleanupTests
+exit [expr {$failed != 0}]
