@@ -70,6 +70,33 @@ static int clone_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_Obj *con
     return result;
 }
 
+/* These settings are shared by all libgit2 users in a process. Configure
+ * them once in the launcher before creating workers, never per transfer. */
+static int limits_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
+{
+    int values[3];
+    (void)data;
+    if (objc != 4) {
+        Tcl_WrongNumArgs(interp, 1, objv, "connectMs ioMs maxObjectBytes");
+        return TCL_ERROR;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (Tcl_GetIntFromObj(interp, objv[i+1], &values[i]) != TCL_OK) return TCL_ERROR;
+        if (values[i] <= 0) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("limits must be positive", -1));
+            return TCL_ERROR;
+        }
+    }
+    if (git_libgit2_opts(GIT_OPT_SET_SERVER_CONNECT_TIMEOUT, values[0]) < 0 ||
+        git_libgit2_opts(GIT_OPT_SET_SERVER_TIMEOUT, values[1]) < 0 ||
+        git_libgit2_opts(GIT_OPT_SET_PACK_MAX_OBJECT_SIZE, (size_t)values[2]) < 0) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("could not configure libgit2 limits", -1));
+        Tcl_SetErrorCode(interp, "TGIT2", "LIMITS", NULL);
+        return TCL_ERROR;
+    }
+    return TCL_OK;
+}
+
 void tgit2_register_workspace(Tcl_Interp *interp);
 
 static void release_git(ClientData data, Tcl_Interp *interp)
@@ -89,6 +116,7 @@ DLLEXPORT int Tgit2_Init(Tcl_Interp *interp)
     if (!Tcl_CreateNamespace(interp, "::tgit2", NULL, NULL)) return TCL_ERROR;
     if (git_libgit2_init() < 0) return git_failure(interp);
     Tcl_CallWhenDeleted(interp, release_git, NULL);
+    Tcl_CreateObjCommand(interp, "::tgit2::limits", limits_cmd, NULL, NULL);
     tgit2_register_workspace(interp);
     Tcl_CreateObjCommand(interp, "::tgit2::clone", clone_cmd, NULL, NULL);
     return Tcl_PkgProvide(interp, "tgit2", PACKAGE_VERSION);

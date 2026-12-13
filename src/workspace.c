@@ -1,13 +1,4 @@
-#include <git2.h>
-#include <tcl.h>
-#include <string.h>
-#include <limits.h>
-
-#if TCL_MAJOR_VERSION < 9
-typedef int TgitSize;
-#else
-typedef Tcl_Size TgitSize;
-#endif
+#include "command.h"
 
 /* Convert Tcl's internal representation before passing a string to libgit2. */
 static int external_string(Tcl_Interp *interp, Tcl_Encoding utf8, Tcl_Obj *obj, Tcl_DString *buf)
@@ -22,33 +13,6 @@ static int external_string(Tcl_Interp *interp, Tcl_Encoding utf8, Tcl_Obj *obj, 
     return 0;
 }
 
-static int invalid(Tcl_Interp *interp, const char *message)
-{
-    Tcl_SetObjResult(interp, Tcl_NewStringObj(message, -1));
-    return -1;
-}
-
-static void oid_result(Tcl_Interp *interp, const git_oid *id)
-{
-    char hex[GIT_OID_HEXSZ + 1];
-    Tcl_SetObjResult(interp, Tcl_NewStringObj(git_oid_tostr(hex, sizeof(hex), id), -1));
-}
-
-static int parse_oid(Tcl_Interp *interp, git_oid *out, const char *hex)
-{
-    if (strlen(hex) != GIT_OID_HEXSZ || git_oid_fromstr(out, hex) < 0)
-        return invalid(interp, "expected a full hexadecimal commit ID");
-    return 0;
-}
-
-typedef struct {
-    Tcl_Interp *interp;
-    Tcl_Encoding utf8;
-    git_repository *repo;
-    Tcl_Obj *const *obj;
-    const char *arg[5];
-} Call;
-
 static int create_bare(git_repository **out, const char *path)
 {
     git_repository_init_options opts = GIT_REPOSITORY_INIT_OPTIONS_INIT;
@@ -56,6 +20,15 @@ static int create_bare(git_repository **out, const char *path)
     opts.initial_head = "main";
     opts.template_path = "";
     return git_repository_init_ext(out, path, &opts);
+}
+
+static int empty_bare(Call *c)
+{
+    if (Tcl_FSCreateDirectory(c->obj[0]) != TCL_OK)
+        return invalid(c->interp, "could not create a fresh repository directory");
+    int rc = create_bare(&c->repo, c->arg[0]);
+    if (rc < 0) Tcl_FSRemoveDirectory(c->obj[0], 1, NULL);
+    return rc;
 }
 
 static int init_repo(Call *c)
@@ -541,19 +514,9 @@ static int direct_child(const char *directory, const char *parent)
     return *child && !strchr(child, '/');
 }
 
-enum { EXTENDED_ERROR = 1, SEPARATE_WORKDIR = 2 };
-
-typedef struct {
-    const char *name;
-    const char *usage;
-    int count;
-    int (*function)(Call *c);
-    unsigned int flags;
-} Command;
-
 static int invoke(const Command *cmd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 {
-    Tcl_DString buffers[5];
+    Tcl_DString buffers[MAX_CALL_ARGS];
     Call c = {0};
     int converted = 0, rc = -1;
     if (objc != cmd->count + 1) {
@@ -565,6 +528,7 @@ static int invoke(const Command *cmd, Tcl_Interp *interp, int objc, Tcl_Obj *con
     c.utf8 = Tcl_GetEncoding(interp, "utf-8");
     if (!c.utf8) return TCL_ERROR;
     for (int i = 0; i < cmd->count; i++) {
+        if ((cmd->flags & BINARY_LAST) && i == cmd->count - 1) break;
         Tcl_DStringInit(&buffers[i]);
         converted++;
         Tcl_Obj *value = c.obj[i];
@@ -587,7 +551,7 @@ static int invoke(const Command *cmd, Tcl_Interp *interp, int objc, Tcl_Obj *con
         invalid(interp, "metadata directory name cannot contain a line break");
         goto done;
     }
-    if (cmd->function != init_repo && cmd->function != init_separate) {
+    if (cmd->function != init_repo && cmd->function != init_separate && cmd->function != empty_bare) {
         rc = git_repository_open_ext(&c.repo, c.arg[0], GIT_REPOSITORY_OPEN_NO_SEARCH, NULL);
         if (rc < 0) goto done;
     }
@@ -651,11 +615,15 @@ void tgit2_register_workspace(Tcl_Interp *interp)
         {NULL, NULL, 0, NULL, 0}
     };
     static const Command refs[] = {
+        {"list", "repository", 1, tgit_list_refs, EXTENDED_ERROR},
+        {"set", "repository refName commitId", 3, tgit_set_ref, EXTENDED_ERROR},
+        {"head", "repository branchRef", 2, tgit_set_head, EXTENDED_ERROR},
         {"get", "repository refName", 2, get_ref, 0},
         {"update", "repository refName expectedId newId", 4, update_ref, 0},
         {NULL, NULL, 0, NULL, 0}
     };
     static const Command repositories[] = {
+        {"bare", "directory", 1, empty_bare, EXTENDED_ERROR},
         {"init", "gitDir workDir author email message", 5, init_separate, EXTENDED_ERROR | SEPARATE_WORKDIR},
         {"configure", "gitDir workDir", 2, configure_separate, EXTENDED_ERROR | SEPARATE_WORKDIR},
         {"open", "gitDir workDir", 2, open_separate, EXTENDED_ERROR | SEPARATE_WORKDIR},
@@ -672,6 +640,8 @@ void tgit2_register_workspace(Tcl_Interp *interp)
     Tcl_CreateObjCommand(interp, "::tgit2::repository", subcommand, (ClientData)repositories, NULL);
     Tcl_CreateObjCommand(interp, "::tgit2::snapshot", subcommand, (ClientData)snapshots, NULL);
     for (const Command *cmd = commands; cmd->name; ++cmd)
+        Tcl_CreateObjCommand(interp, cmd->name, simple_cmd, (ClientData)cmd, NULL);
+    for (const Command *cmd = tgit_history_commands; cmd->name; ++cmd)
         Tcl_CreateObjCommand(interp, cmd->name, simple_cmd, (ClientData)cmd, NULL);
     Tcl_CreateObjCommand(interp, "::tgit2::worktree", subcommand, (ClientData)worktrees, NULL);
     Tcl_CreateObjCommand(interp, "::tgit2::ref", subcommand, (ClientData)refs, NULL);

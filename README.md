@@ -3,7 +3,7 @@
 Manage Git repositories and linked worktrees from Tcl using libgit2.
 
 ```tcl
-package require tgit2 0.3.0
+package require tgit2 0.4.0
 tgit2::clone -depth 1 https://github.com/jerily/tgit2.git ./checkout
 ```
 
@@ -32,6 +32,53 @@ parents. A worktree name is one branch-name component. Each checkout owns a
 branch under `refs/heads/tgit2-worktrees/`. Export or retain a reference to a
 commit before removing its checkout. Commits use the identity
 `tgit2 <tgit2@localhost>`.
+
+## Fetch and inspect committed trees
+
+Use a bare repository to download selected objects without creating a checkout.
+A fetch returns a dictionary with the selected reference and its peeled commit
+ID. It writes objects and shallow boundaries. The caller chooses when to
+publish the new tip.
+
+```tcl
+package require tgit2 0.4.0
+set repo [file normalize mirror.git]
+tgit2::repository bare $repo
+set tip [tgit2::fetch $repo https://github.com/jerily/tgit2.git HEAD 1 16777216 30]
+set ref [dict get $tip ref]
+set id [dict get $tip id]
+tgit2::ref set $repo $ref $id
+tgit2::ref head $repo $ref
+set files [tgit2::read_dir $repo $id {} true 10000]
+set readme [encoding convertfrom utf-8 [tgit2::read_file $repo $id README.md 1048576]]
+```
+
+| Command | Result |
+| --- | --- |
+| `tgit2::repository bare directory` | Exclusively create a bare repository with an unborn branch. |
+| `tgit2::fetch repo url ref depth maxBytes timeoutSeconds` | Download a single branch, tag, remote HEAD or full ID supported by the server. Returns `ref` and `id`. A depth of 0 requests full history. |
+| `tgit2::ref set repo refName commitId` | Create or replace a direct reference in a bare repository. Use `ref update` when you need an expected-ID check. |
+| `tgit2::ref head repo branchRef` | Select an existing local branch as HEAD in a bare repository. |
+| `tgit2::ref list repo` | Dictionary of direct reference names and their object IDs. |
+| `tgit2::resolve repo refOrId` | Resolve HEAD, an exact reference name or a full ID to a commit, peeling tags. |
+| `tgit2::read_dir repo commitId path recursive maxEntries` | Entries with relative path, type, numeric mode and object ID. An empty path selects the root. |
+| `tgit2::read_file repo commitId path maxBytes` | Original bytes of a regular file. Symlinks and submodules are never followed. |
+| `tgit2::diff_tree repo fromId toId files\|patch maxEntries maxPatchBytes` | File dictionaries with path and status (added, modified or deleted), or a unified patch. Renames produce a deletion and an addition. |
+| `tgit2::log repo commitId limit` | Walk the available history, returning id, time in epoch seconds and up to 1024 bytes of the subject. |
+| `tgit2::pack repo commitIds maxBytes` | Return a Git pack containing the union of the selected commit histories. |
+| `tgit2::unpack repo bytes` | Index and import a pack into the object database. Recreate references and shallow boundaries separately. |
+
+Pack bytes contain objects only. For shallow histories, preserve the repository's
+`shallow` file and restore the applicable boundary IDs before walking or
+verifying commits. Use `verify` to check the selected histories after import.
+
+The anonymous fetch uses the supplied URL literally, skips URL rewrites,
+disables proxies and refuses off-site redirects. It checks the byte and time
+budgets during transfer and at completion. To bound socket waits and individual
+objects, the application launcher can call `tgit2::limits 5000 20000 16777216`
+once before starting workers. These are **process-wide** libgit2 settings for
+connect milliseconds, I/O milliseconds and maximum packed object size in bytes.
+Use a worker deadline for a hard limit on the complete job.
 
 ## Separate metadata directories and snapshots
 
